@@ -1,0 +1,87 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+*.egg
+.eggs/
+build/
+dist/
+wheels/
+*.whl
+.installed.cfg
+develop-eggs/
+downloads/
+parts/
+sdist/
+var/
+MANIFEST
+
+# ---- Virtual environments ----
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# ---- uv ----
+# Keep uv.lock tracked for reproducible installs; only ignore caches.
+.uv/
+
+# ---- Test / coverage ----
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.tox/
+.nox/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+
+# ---- Playwright ----
+playwright-report/
+test-results/
+
+# ---- findjobs runtime data (NEVER commit user data / credentials) ----
+# Browser session / login cookies — contain account credentials.
+.findjobs/
+*.session.json
+storage_state*.json
+auth_state*.json
+
+# Local user config & resume (may contain personal data).
+config.yaml
+config.yml
+config.local.yaml
+resume.yaml
+resume.local.yaml
+*.resume.json
+
+# SQLite tracking DB and logs.
+*.db
+*.sqlite
+*.sqlite3
+logs/
+*.log
+
+# Screenshots / debug dumps captured during runs.
+screenshots/
+debug/
+*.har
+
+# ---- Secrets ----
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# ---- Editor / OS ----
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

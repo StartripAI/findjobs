@@ -1,0 +1,18 @@
+findjobs
+Copyright 2026 The findjobs Authors
+
+This product includes software developed as an open-source project.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+This software automates interactions with third-party recruitment
+platforms on behalf of, and using the credentials of, the individual
+end user who runs it. It is an independent project and is not
+affiliated with, endorsed by, or sponsored by any recruitment platform,
+company, or service referenced in the source code or documentation.
+All product names, logos, and brands are property of their respective
+owners and are used for identification purposes only.
