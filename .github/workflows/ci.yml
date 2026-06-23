@@ -22,7 +22,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: uv pip install --system -e ".[dev]"
+        run: uv pip install -e ".[dev]"
 
       - name: Lint (ruff)
         run: ruff check .
@@ -44,5 +44,5 @@ jobs:
 
       - name: Wheel smoke test
         run: |
-          python -m pip install --force-reinstall --no-deps dist/*.whl
+          uv pip install --force-reinstall --no-deps dist/*.whl
           findjobs version
