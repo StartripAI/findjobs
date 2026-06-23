@@ -31,7 +31,6 @@ classifiers = [
 dependencies = [
     "playwright>=1.44",
     "pydantic>=2.6",
-    "pydantic-settings>=2.2",
     "typer>=0.12",
     "rich>=13.7",
     "pyyaml>=6.0",
@@ -43,12 +42,18 @@ dependencies = [
 
 [project.optional-dependencies]
 anthropic = ["anthropic>=0.30"]
+dashboard = ["fastapi>=0.110", "uvicorn>=0.29"]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "pytest-cov>=5.0",
     "ruff>=0.5",
     "mypy>=1.10",
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "build>=1.2",
+    "twine>=5.0",
+    "check-wheel-contents>=0.6",
 ]
 
 [project.urls]
@@ -61,6 +66,25 @@ findjobs = "findjobs.cli:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["findjobs"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/findjobs",
+    "/tests",
+    "/docs",
+    "/README.md",
+    "/CONTRIBUTING.md",
+    "/LICENSE",
+    "/NOTICE",
+    "/pyproject.toml",
+    "/config.example.yaml",
+    "/resume.example.yaml",
+]
+exclude = [
+    "/SKILL.md",
+    "/docs/assets/render_visuals.py",
+    "/docs/assets/findjobs-visuals.html",
+]
 
 [tool.ruff]
 line-length = 100

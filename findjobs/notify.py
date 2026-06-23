@@ -11,8 +11,21 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from urllib.parse import urlparse
 
 logger = logging.getLogger("findjobs.notify")
+
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_PHONE_RE = re.compile(r"(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d{9}(?!\d)")
+
+
+def _redact(text: str, *, max_len: int = 300) -> str:
+    text = _EMAIL_RE.sub("[email]", text)
+    text = _PHONE_RE.sub("[phone]", text)
+    if len(text) > max_len:
+        return text[:max_len] + "..."
+    return text
 
 
 def notify(webhook: str | None, title: str, body: str = "") -> bool:
@@ -23,15 +36,20 @@ def notify(webhook: str | None, title: str, body: str = "") -> bool:
     """
     if not webhook:
         return False
+    parsed = urlparse(webhook)
+    if parsed.scheme != "https":
+        logger.warning("通知 webhook 必须使用 https，已跳过: %s", webhook)
+        return False
+    safe_body = _redact(body)
     payload = {
         "title": title,
-        "body": body,
+        "body": safe_body,
         # aliases so the same payload works with Server酱 / WeCom / custom bots
         "text": title,
-        "desp": body,
-        "content": f"{title}\n{body}".strip(),
+        "desp": safe_body,
+        "content": f"{title}\n{safe_body}".strip(),
         "msgtype": "text",
-        "msg": {"text": f"{title}\n{body}".strip()},
+        "msg": {"text": f"{title}\n{safe_body}".strip()},
     }
     try:
         import httpx  # local import keeps import-time deps light
@@ -48,5 +66,8 @@ def notify(webhook: str | None, title: str, body: str = "") -> bool:
 
 def format_reply_alert(company: str, title: str, last_message: str) -> tuple[str, str]:
     head = f"[findjobs] {company} · {title} 有新回复"
-    body = json.dumps({"company": company, "job": title, "msg": last_message}, ensure_ascii=False)
+    payload = {"company": company, "job": title}
+    if last_message:
+        payload["msg"] = last_message
+    body = json.dumps(payload, ensure_ascii=False)
     return head, body

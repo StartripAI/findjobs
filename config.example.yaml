@@ -1,6 +1,7 @@
 # ============================================================================
 # findjobs 配置文件  (复制本文件或运行 `findjobs init` 生成)
-# 提示: 先保持 dry_run: true 预览效果，确认无误后再改为 false 实际投递。
+# 提示: 默认 preview 只生成本地审批项；--no-dry-run / dry_run:false 会进入 supervised-live，
+#      只投递你已批准且内容未变的审批项。
 # ============================================================================
 
 llm:
@@ -14,6 +15,7 @@ llm:
   provider: openai
   model: qwen-plus
   base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+  # api_key_env: DASHSCOPE_API_KEY  # 可选：自定义或明确指定读取哪个环境变量
   # api_key: 强烈建议改用环境变量，不要写进文件。例如:
   #   export DASHSCOPE_API_KEY=sk-xxx   (或 OPENAI_API_KEY / DEEPSEEK_API_KEY ...)
   temperature: 0.4
@@ -31,13 +33,22 @@ filters:
   min_match_score: 65       # LLM 匹配分阈值（低于此分不投）
 
 run:
-  dry_run: true             # true=只预览不投递；确认无误后改 false
+  dry_run: true             # 兼容旧配置；true=preview，false=supervised-live
+  # mode: preview            # preview | assist | supervised-live | live
   headless: false           # false=显示浏览器（首次需扫码登录）
   daily_limit: 80           # 每日全平台投递总上限
   min_delay_seconds: 4      # 操作间隔（拟人化，越大越安全）
   max_delay_seconds: 11
   auto_chat: true           # 自动回复招聘方消息（Boss/猎聘）
   auto_chat_max_turns: 4    # 自动沟通几轮后转人工
+  stealth: false            # 默认不隐藏自动化指纹；确需时再显式改 true
+
+consent:
+  webhook_notifications: false
+  resume_upload: false
+  stealth_mode: false
+  auto_chat: false
+  live_actions: false
 
 platforms:
   boss:                     # Boss直聘（最推荐，沟通即投递）
@@ -73,4 +84,5 @@ platforms:
       - "https://jobs.lever.co/example/abcde-12345"
 
 # notify_webhook: "https://sctapi.ftqq.com/xxx.send"  # 可选：有新回复时推送
+# notify_include_message: false  # 默认不把招聘方原文发到 webhook
 # data_dir: "./.findjobs"   # 可选：浏览器会话与数据库存放目录（默认在用户数据目录）

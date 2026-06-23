@@ -54,6 +54,7 @@ auth_state*.json
 # Local user config & resume (may contain personal data).
 config.yaml
 config.yml
+!.github/ISSUE_TEMPLATE/config.yml
 config.local.yaml
 resume.yaml
 resume.local.yaml

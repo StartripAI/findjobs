@@ -52,7 +52,11 @@ def test_client_lazy_no_network_on_construct():
 def test_resolved_api_key_priority(monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds")
-    cfg = LLMConfig(provider="openai", model="deepseek-chat")
+    cfg = LLMConfig(
+        provider="openai",
+        model="deepseek-chat",
+        base_url="https://api.deepseek.com/v1",
+    )
     assert cfg.resolved_api_key() == "sk-ds"
     cfg2 = LLMConfig(provider="openai", model="x", api_key="sk-explicit")
     assert cfg2.resolved_api_key() == "sk-explicit"  # explicit wins

@@ -32,10 +32,23 @@ async def human_delay(low: float = 0.6, high: float = 1.8) -> None:
     await asyncio.sleep(jitter(low, high))
 
 
-async def human_type(locator, text: str, *, min_delay: float = 0.04, max_delay: float = 0.16) -> None:
+async def human_type(
+    locator,
+    text: str,
+    *,
+    min_delay: float = 0.04,
+    max_delay: float = 0.16,
+    clear: bool = True,
+) -> None:
     """Type ``text`` into a Playwright locator one character at a time with
     randomised inter-key delays, the way a person would."""
     await locator.click()
+    if clear:
+        try:
+            await locator.fill("")
+        except Exception:  # noqa: BLE001 - contenteditable fallbacks vary by site
+            await locator.press("Meta+A")
+            await locator.press("Backspace")
     for ch in text:
         await locator.type(ch, delay=jitter(min_delay, max_delay) * 1000)
     await asyncio.sleep(jitter(0.2, 0.6))

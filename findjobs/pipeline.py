@@ -26,16 +26,22 @@ from .llm.client import LLMClient
 from .llm.greeting import write_greeting
 from .llm.matcher import score_job
 from .llm.reply import draft_reply
+from .llm.validation import derive_evidence_refs, validate_generated_message
 from .models import (
+    ActionKind,
     Application,
     ApplicationStatus,
     ChatMessage,
     Job,
     Platform,
     Resume,
+    RetryDisposition,
+    RetryPolicy,
+    RunMode,
 )
 from .notify import format_reply_alert, notify
 from .platforms import REGISTRY, ApplyOutcome
+from .safety import ConsentError, require_consent, resolve_mode, review_payload_hash
 from .tracker import Tracker
 
 logger = logging.getLogger("findjobs.pipeline")
@@ -49,14 +55,19 @@ class RunStats:
         self.skipped = 0
         self.scored = 0
         self.applied = 0
+        self.previewed = 0
         self.already = 0
         self.failed = 0
 
     def summary(self) -> str:
         return (
             f"发现 {self.discovered} · 跳过 {self.skipped} · 评分 {self.scored} · "
-            f"投递 {self.applied} · 已投过 {self.already} · 失败 {self.failed}"
+            f"预览 {self.previewed} · 投递 {self.applied} · 已投过 {self.already} · 失败 {self.failed}"
         )
+
+    @property
+    def run_submissions(self) -> int:
+        return self.applied + self.previewed
 
 
 class Pipeline:
@@ -73,6 +84,7 @@ class Pipeline:
         self.resume = resume
         self.tracker = tracker
         self.llm = llm
+        self.mode = resolve_mode(config)
         # on_event(kind: str, message: str) -> None : optional UI hook.
         self.on_event = on_event or (lambda kind, message: None)
 
@@ -85,7 +97,12 @@ class Pipeline:
 
     def _make_adapter(self, platform: Platform):
         cls = REGISTRY[platform]
-        return cls(self.resume, dry_run=self.config.run.dry_run, llm=self.llm)
+        return cls(
+            self.resume,
+            dry_run=self.mode in {RunMode.PREVIEW, RunMode.ASSIST},
+            llm=self.llm,
+            allow_resume_upload=self.config.consent.resume_upload,
+        )
 
     # ================================================================ apply
     async def run_apply(
@@ -101,14 +118,15 @@ class Pipeline:
             self._emit("warn", "未启用任何平台，请在 config.yaml 的 platforms 下开启。")
             return stats
 
-        global_limit = limit_override or self.config.run.daily_limit
+        daily_limit = self.config.run.daily_limit
+        run_limit = limit_override
         for platform in targets:
             already_today = self.tracker.count_applied_today()
-            if already_today >= global_limit:
-                self._emit("limit", f"今日全局投递已达上限 {global_limit}，停止。")
+            if self.mode == RunMode.LIVE and already_today >= daily_limit:
+                self._emit("limit", f"今日全局投递已达上限 {daily_limit}，停止。")
                 break
             try:
-                await self._apply_one_platform(session, platform, stats, global_limit)
+                await self._apply_one_platform(session, platform, stats, daily_limit, run_limit)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("平台 %s 运行异常", platform.value)
                 self._emit("error", f"{platform.display_name} 运行异常: {exc}")
@@ -120,7 +138,8 @@ class Pipeline:
         session: BrowserSession,
         platform: Platform,
         stats: RunStats,
-        global_limit: int,
+        daily_limit: int,
+        run_limit: int | None,
     ) -> None:
         pcfg = self.config.platform(platform)
         adapter = self._make_adapter(platform)
@@ -144,15 +163,13 @@ class Pipeline:
                 stats.discovered += 1
 
                 # ---- quota guards ----
-                if self.tracker.count_applied_today() >= global_limit:
-                    self._emit("limit", f"今日全局投递已达上限 {global_limit}，停止。")
+                if run_limit is not None and stats.run_submissions >= run_limit:
+                    self._emit("limit", f"本轮投递/预览已达上限 {run_limit}，停止。")
                     return
-                if platform_done >= pcfg.daily_limit:
-                    self._emit("limit", f"{platform.display_name}: 今日已达平台上限 {pcfg.daily_limit}。")
-                    return
-
                 # ---- dedupe ----
-                if self.tracker.seen(job.key):
+                existing = self.tracker.get(job.key)
+                if existing and self._skip_existing(existing.status):
+                    stats.already += 1
                     continue
 
                 # ---- cheap rule filter ----
@@ -179,11 +196,99 @@ class Pipeline:
                 # ---- greeting + apply ----
                 greeting = write_greeting(self.llm, self.resume, job)
                 app.greeting = greeting
+                app.greeting_evidence = derive_evidence_refs(self.resume, greeting)
+                validation = validate_generated_message(
+                    greeting,
+                    self.resume,
+                    kind="greeting",
+                    evidence=app.greeting_evidence,
+                    max_chars=140,
+                )
+                if not validation.ok:
+                    app.status = ApplicationStatus.SKIPPED
+                    app.skip_reason = "打招呼文案未通过安全校验: " + "; ".join(validation.warnings)
+                    app.validation_warnings = validation.warnings
+                    stats.skipped += 1
+                    self.tracker.upsert(app)
+                    self._emit("skip", f"✗ {job.short()} | {app.skip_reason}")
+                    continue
+                review_payload = self._apply_review_payload(app)
+
+                if self.mode in {RunMode.PREVIEW, RunMode.ASSIST}:
+                    self._queue_apply_review(app, review_payload, stats)
+                    continue
+
+                if self.mode == RunMode.SUPERVISED_LIVE:
+                    consumed = self.tracker.consume_review_action(
+                        kind=ActionKind.APPLY,
+                        application_key=app.key,
+                        payload_hash=review_payload_hash(review_payload),
+                    )
+                    if consumed is None:
+                        self._queue_apply_review(
+                            app,
+                            review_payload,
+                            stats,
+                            reason="supervised-live requires approval before submit",
+                        )
+                        continue
+
+                if self.tracker.count_applied_today() >= daily_limit:
+                    self._emit("limit", f"今日全局投递已达上限 {daily_limit}，停止。")
+                    return
+                if platform_done >= pcfg.daily_limit:
+                    self._emit("limit", f"{platform.display_name}: 今日已达平台上限 {pcfg.daily_limit}。")
+                    return
+                try:
+                    require_consent(self.config, ActionKind.APPLY)
+                except ConsentError as exc:
+                    self._emit("error", str(exc))
+                    return
+                self.tracker.upsert(app)
+                claim_owner = f"pipeline:{id(self)}"
+                claimed = self.tracker.claim_application(app.key, owner=claim_owner)
+                if claimed is None:
+                    self._emit("warn", f"{job.short()} 已被其他运行占用或状态不可投递，跳过。")
+                    continue
+                self.tracker.append_audit(
+                    "external.apply.started",
+                    application_key=app.key,
+                    message="Submitting approved application",
+                    payload=review_payload,
+                )
                 result = await adapter.apply(page, job, greeting)
+                if result.outcome in {
+                    ApplyOutcome.FAILED,
+                    ApplyOutcome.NEEDS_LOGIN,
+                    ApplyOutcome.SKIPPED,
+                }:
+                    paths = await session.capture_failure(
+                        page,
+                        platform=platform.value,
+                        action="apply",
+                        job_key=job.key,
+                    )
+                    result.artifact_paths.extend(paths)
+                    app.diagnostics.extend(paths)
+                    if paths:
+                        self._emit("diagnostic", f"{job.short()} 失败诊断已保存: {', '.join(paths)}")
+                self.tracker.append_audit(
+                    "external.apply.completed",
+                    application_key=app.key,
+                    message=result.message,
+                    payload={"outcome": result.outcome.value},
+                )
                 self._apply_result_to_app(app, result, stats)
+                self.tracker.set_retry_policy(self._retry_policy_for_result(app.key, result))
+                self.tracker.release_claim(
+                    app.key,
+                    owner=claim_owner,
+                    to_status=app.status,
+                    message=result.message,
+                    app=app,
+                )
                 if result.outcome == ApplyOutcome.SUBMITTED:
                     platform_done += 1
-                self.tracker.upsert(app)
 
                 if result.outcome == ApplyOutcome.LIMIT_REACHED:
                     self._emit("limit", f"{platform.display_name}: {result.message}")
@@ -194,14 +299,27 @@ class Pipeline:
                     self.config.run.max_delay_seconds,
                 )
 
+    @staticmethod
+    def _skip_existing(status: ApplicationStatus) -> bool:
+        return status in {
+            ApplicationStatus.SKIPPED,
+            ApplicationStatus.APPLIED,
+            ApplicationStatus.REPLIED,
+            ApplicationStatus.CHATTING,
+            ApplicationStatus.ESCALATED,
+            ApplicationStatus.INTERVIEW,
+            ApplicationStatus.REJECTED,
+        }
+
     def _apply_result_to_app(self, app: Application, result, stats: RunStats) -> None:
-        tag = "[dry-run] " if self.config.run.dry_run else ""
+        tag = f"[{self.mode.value}] " if self.mode != RunMode.LIVE else ""
         if result.outcome == ApplyOutcome.SUBMITTED:
             app.status = ApplicationStatus.APPLIED
             app.applied_at = datetime.now(timezone.utc)
-            app.messages.append(ChatMessage(role="candidate", text=app.greeting or ""))
             stats.applied += 1
-            self._emit("apply", f"{tag}✓ {app.job.short()} | 匹配 {app.match.score:.0f}")
+            app.messages.append(ChatMessage(role="candidate", text=app.greeting or ""))
+            score = app.match.score if app.match else 0
+            self._emit("apply", f"{tag}✓ {app.job.short()} | 匹配 {score:.0f}")
         elif result.outcome == ApplyOutcome.ALREADY_APPLIED:
             app.status = ApplicationStatus.APPLIED
             stats.already += 1
@@ -218,6 +336,81 @@ class Pipeline:
             app.skip_reason = result.message
             stats.failed += 1
             self._emit("error", f"⚠ 投递失败 {app.job.short()} | {result.message}")
+
+    def _retry_policy_for_result(self, application_key: str, result) -> RetryPolicy:
+        if result.outcome in {ApplyOutcome.SUBMITTED, ApplyOutcome.ALREADY_APPLIED}:
+            return RetryPolicy(application_key=application_key, disposition=RetryDisposition.NONE)
+        if result.outcome == ApplyOutcome.LIMIT_REACHED:
+            return RetryPolicy(
+                application_key=application_key,
+                disposition=RetryDisposition.RETRYABLE,
+                attempts=0,
+                reason=result.message or "platform limit reached",
+            )
+        if result.outcome == ApplyOutcome.FAILED:
+            return RetryPolicy(
+                application_key=application_key,
+                disposition=RetryDisposition.RETRYABLE,
+                attempts=1,
+                reason=result.message or "automation failed",
+            )
+        if result.outcome == ApplyOutcome.NEEDS_LOGIN:
+            return RetryPolicy(
+                application_key=application_key,
+                disposition=RetryDisposition.MANUAL_REVIEW,
+                reason=result.message or "login required",
+            )
+        return RetryPolicy(
+            application_key=application_key,
+            disposition=RetryDisposition.PERMANENT,
+            reason=result.message or "not retryable",
+        )
+
+    def _apply_review_payload(self, app: Application) -> dict[str, object]:
+        return {
+            "job_key": app.key,
+            "platform": app.job.platform.value,
+            "external_id": app.job.external_id,
+            "target_url": app.job.url,
+            "title": app.job.title,
+            "company": app.job.company,
+            "match_score": app.match.score if app.match else None,
+            "greeting": app.greeting or "",
+            "evidence": [item.model_dump() for item in app.greeting_evidence],
+            "validation_warnings": app.validation_warnings,
+        }
+
+    def _queue_apply_review(
+        self,
+        app: Application,
+        payload: dict[str, object],
+        stats: RunStats,
+        *,
+        reason: str | None = None,
+    ) -> None:
+        app.status = ApplicationStatus.PREVIEWED
+        if app.greeting:
+            app.messages.append(
+                ChatMessage(
+                    role="candidate",
+                    text=app.greeting,
+                    evidence=app.greeting_evidence,
+                    validation_warnings=app.validation_warnings,
+                )
+            )
+        self.tracker.upsert(app)
+        action = self.tracker.enqueue_review_action(
+            kind=ActionKind.APPLY,
+            application_key=app.key,
+            payload=payload,
+            reason=reason,
+        )
+        stats.previewed += 1
+        score = app.match.score if app.match else 0
+        self._emit(
+            "apply",
+            f"[{self.mode.value}] 待审批 {app.job.short()} | 匹配 {score:.0f} | review {action.id}",
+        )
 
     def _record(
         self,
@@ -284,21 +477,73 @@ class Pipeline:
         if decision is None:
             self._escalate(job, convo, "无法自动回复（模型不确定）")
             return 0
+        reply_evidence = getattr(decision, "evidence", None) or derive_evidence_refs(
+            self.resume,
+            decision.reply,
+        )
+        reply_validation = validate_generated_message(
+            decision.reply,
+            self.resume,
+            kind="reply",
+            evidence=reply_evidence,
+            max_chars=240,
+        )
+        if decision.reply and not reply_validation.ok:
+            self._escalate(
+                job,
+                convo,
+                "生成回复未通过安全校验: " + "; ".join(reply_validation.warnings),
+            )
+            return 0
         if decision.escalate:
             # Optionally send a polite holding line, then alert the human.
-            if decision.reply and not self.config.run.dry_run:
+            if decision.reply and self.mode == RunMode.LIVE:
+                try:
+                    require_consent(self.config, ActionKind.CHAT_REPLY)
+                except ConsentError as exc:
+                    self._emit("error", str(exc))
+                    return 0
                 await adapter.send_message(page, convo, decision.reply)
+            elif decision.reply:
+                self._queue_chat_review(
+                    job,
+                    convo,
+                    decision.reply,
+                    decision.reason,
+                    evidence=reply_evidence,
+                    warnings=reply_validation.warnings,
+                )
             self._escalate(job, convo, decision.reason or "需要本人决策")
             return 0
 
-        if self.config.run.dry_run:
-            self._emit("chat", f"[dry-run] 拟回复 {convo.company or convo.contact_name}: {decision.reply}")
+        if self.mode != RunMode.LIVE:
+            self._queue_chat_review(
+                job,
+                convo,
+                decision.reply,
+                decision.reason,
+                evidence=reply_evidence,
+                warnings=reply_validation.warnings,
+            )
+            self._emit("chat", f"[{self.mode.value}] 拟回复 {convo.company or convo.contact_name}: {decision.reply}")
             return 1
 
+        try:
+            require_consent(self.config, ActionKind.CHAT_REPLY)
+        except ConsentError as exc:
+            self._emit("error", str(exc))
+            return 0
         ok = await adapter.send_message(page, convo, decision.reply)
         if ok:
             self._emit("chat", f"→ {convo.company or convo.contact_name}: {decision.reply}")
-            self._record_chat(job, convo, decision.reply, ApplicationStatus.CHATTING)
+            self._record_chat(
+                job,
+                convo,
+                decision.reply,
+                ApplicationStatus.CHATTING,
+                evidence=reply_evidence,
+                warnings=reply_validation.warnings,
+            )
             return 1
         self._escalate(job, convo, "发送失败")
         return 0
@@ -318,10 +563,56 @@ class Pipeline:
 
     def _escalate(self, job: Job, convo, reason: str) -> None:
         self._emit("escalate", f"⚑ 需人工 {convo.company or convo.contact_name}: {reason}")
+        if self.mode != RunMode.LIVE:
+            self._emit("chat", f"[{self.mode.value}] 将转人工: {reason}")
+            self._record_chat(job, convo, None, ApplicationStatus.ESCALATED, reason=reason)
+            return
         last = convo.messages[-1].text if convo.messages else ""
+        if not self.config.notify_include_message:
+            last = ""
         title, body = format_reply_alert(convo.company or convo.contact_name, convo.job_title, last)
-        notify(self.config.notify_webhook, title, body)
+        try:
+            require_consent(self.config, ActionKind.NOTIFY)
+        except ConsentError as exc:
+            self._emit("warn", f"通知已跳过: {exc}")
+        else:
+            notify(self.config.notify_webhook, title, body)
         self._record_chat(job, convo, None, ApplicationStatus.ESCALATED, reason=reason)
+
+    def _queue_chat_review(
+        self,
+        job: Job,
+        convo,
+        reply: str,
+        reason: str = "",
+        *,
+        evidence=None,
+        warnings: list[str] | None = None,
+    ) -> None:
+        payload: dict[str, object] = {
+            "job_key": job.key,
+            "platform": job.platform.value,
+            "contact_id": convo.contact_id,
+            "contact_name": convo.contact_name,
+            "company": convo.company,
+            "job_title": convo.job_title,
+            "reply": reply,
+            "reason": reason,
+            "evidence": [item.model_dump() for item in (evidence or [])],
+            "validation_warnings": warnings or [],
+        }
+        action = self.tracker.enqueue_review_action(
+            kind=ActionKind.CHAT_REPLY,
+            application_key=job.key,
+            payload=payload,
+            reason=reason or None,
+        )
+        self.tracker.append_audit(
+            "chat.drafted",
+            application_key=job.key,
+            message=f"Queued chat reply review {action.id}",
+            payload=payload,
+        )
 
     def _record_chat(
         self,
@@ -331,6 +622,8 @@ class Pipeline:
         status: ApplicationStatus,
         *,
         reason: str | None = None,
+        evidence=None,
+        warnings: list[str] | None = None,
     ) -> None:
         app = self.tracker.get(job.key) or Application(job=job)
         app.status = status
@@ -338,5 +631,12 @@ class Pipeline:
             app.skip_reason = reason
         app.messages = list(convo.messages)
         if reply:
-            app.messages.append(ChatMessage(role="candidate", text=reply))
+            app.messages.append(
+                ChatMessage(
+                    role="candidate",
+                    text=reply,
+                    evidence=evidence or [],
+                    validation_warnings=warnings or [],
+                )
+            )
         self.tracker.upsert(app)

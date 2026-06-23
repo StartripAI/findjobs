@@ -33,7 +33,7 @@ from ..browser.humanize import human_delay, jitter
 from ..models import Job, JobType
 from ..models import Platform as P
 from ..parsing import parse_salary
-from .base import ApplyOutcome, ApplyResult, Platform
+from .base import AdapterContract, ApplyOutcome, ApplyResult, Platform, SelectorProbe
 
 logger = logging.getLogger("findjobs.platform.job51")
 
@@ -117,6 +117,23 @@ class Job51Platform(Platform):
     # 51job 走「投递简历」模式而非聊天，故不支持自动沟通/回复流程。
     supports_chat = False
 
+    def contract(self) -> AdapterContract:
+        return AdapterContract(
+            platform=self.platform,
+            search=[
+                SelectorProbe(name="job_card", selectors=[SEL_JOB_CARD]),
+                SelectorProbe(name="job_name", selectors=[SEL_JOB_NAME]),
+                SelectorProbe(name="company", selectors=[SEL_COMPANY]),
+            ],
+            detail=[SelectorProbe(name="description", selectors=[SEL_DETAIL_JD], required=False)],
+            apply=[
+                SelectorProbe(name="apply_button", selectors=[SEL_APPLY_BTN]),
+                SelectorProbe(name="confirm_button", selectors=[SEL_APPLY_CONFIRM], required=False),
+            ],
+            login_markers=["登录", "扫码"],
+            limit_markers=["上限", "频繁", "验证码"],
+        )
+
     # ----------------------------------------------------------------- auth
     async def ensure_login(self, page: Any, *, timeout: float = 180.0) -> bool:
         await page.goto(f"{BASE}/pc/search", wait_until="domcontentloaded")
@@ -158,9 +175,11 @@ class Job51Platform(Platform):
             login_link = page.locator(
                 "a:has-text('登录'), a[href*='login.51job.com'], .login"
             ).first
-            return not await login_link.count()
+            if await login_link.count():
+                return False
         except Exception:  # noqa: BLE001
-            return False
+            pass
+        return False
 
     # --------------------------------------------------------------- search
     async def search(
@@ -334,8 +353,7 @@ class Job51Platform(Platform):
 
             if await self._already_applied(page):
                 return ApplyResult(outcome=ApplyOutcome.SUBMITTED, message="已投递简历")
-            # 没有明确的成功标志时，仍视作已提交（按钮已点击且无报错/拦截）。
-            return ApplyResult(outcome=ApplyOutcome.SUBMITTED, message="已点击投递")
+            return ApplyResult(outcome=ApplyOutcome.SKIPPED, message="未确认投递成功，需人工检查")
         except Exception as exc:  # noqa: BLE001
             logger.warning("投递失败 (%s): %s", job.short(), exc)
             return ApplyResult(outcome=ApplyOutcome.FAILED, message=str(exc))

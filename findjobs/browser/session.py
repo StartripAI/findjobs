@@ -15,6 +15,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from ..platforms.diagnostics import artifact_path
 from .humanize import STEALTH_INIT_SCRIPT
 
 logger = logging.getLogger("findjobs.browser")
@@ -25,13 +26,13 @@ _DEFAULT_UA = (
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 
-_LAUNCH_ARGS = [
-    "--disable-blink-features=AutomationControlled",
+_BASE_LAUNCH_ARGS = [
     "--no-default-browser-check",
     "--no-first-run",
     "--disable-infobars",
     "--start-maximized",
 ]
+_STEALTH_LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"]
 
 
 class BrowserSession:
@@ -45,13 +46,20 @@ class BrowserSession:
         locale: str = "zh-CN",
         timezone: str = "Asia/Shanghai",
         user_agent: str | None = None,
+        stealth: bool = False,
     ):
-        self.profile_dir = Path(data_dir).expanduser() / "browser_profile"
-        self.profile_dir.mkdir(parents=True, exist_ok=True)
+        self.data_dir = Path(data_dir).expanduser()
+        self.profile_dir = self.data_dir / "browser_profile"
+        self.profile_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            self.profile_dir.chmod(0o700)
+        except OSError:
+            pass
         self.headless = headless
         self.locale = locale
         self.timezone = timezone
         self.user_agent = user_agent or _DEFAULT_UA
+        self.stealth = stealth
 
         self._pw: Any = None
         self.context: Any = None
@@ -73,17 +81,23 @@ class BrowserSession:
 
         self._pw = await async_playwright().start()
         logger.info("启动浏览器 (headless=%s, profile=%s)", self.headless, self.profile_dir)
+        args = [*_BASE_LAUNCH_ARGS]
+        ignore_default_args = []
+        if self.stealth:
+            args.extend(_STEALTH_LAUNCH_ARGS)
+            ignore_default_args.append("--enable-automation")
         self.context = await self._pw.chromium.launch_persistent_context(
             user_data_dir=str(self.profile_dir),
             headless=self.headless,
-            args=_LAUNCH_ARGS,
+            args=args,
             locale=self.locale,
             timezone_id=self.timezone,
             user_agent=self.user_agent,
             viewport={"width": 1440, "height": 900},
-            ignore_default_args=["--enable-automation"],
+            ignore_default_args=ignore_default_args,
         )
-        await self.context.add_init_script(STEALTH_INIT_SCRIPT)
+        if self.stealth:
+            await self.context.add_init_script(STEALTH_INIT_SCRIPT)
         self.context.set_default_timeout(30_000)
 
     async def new_page(self) -> Any:
@@ -95,6 +109,29 @@ class BrowserSession:
             if page.url in ("about:blank", ""):
                 return page
         return await self.context.new_page()
+
+    async def capture_failure(
+        self,
+        page: Any,
+        *,
+        platform: str,
+        action: str,
+        job_key: str,
+    ) -> list[str]:
+        paths: list[str] = []
+        html_path = artifact_path(self.data_dir, platform, action, job_key, "html")
+        try:
+            html_path.write_text(await page.content(), encoding="utf-8")
+            paths.append(str(html_path))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("保存失败 HTML 失败: %s", exc)
+        screenshot_path = artifact_path(self.data_dir, platform, action, job_key, "png")
+        try:
+            await page.screenshot(path=str(screenshot_path), full_page=True)
+            paths.append(str(screenshot_path))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("保存失败截图失败: %s", exc)
+        return paths
 
     async def close(self) -> None:
         try:

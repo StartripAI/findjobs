@@ -22,7 +22,7 @@ from ..browser.humanize import human_delay, human_type, jitter
 from ..models import ChatMessage, Job, JobType
 from ..models import Platform as P
 from ..parsing import parse_salary
-from .base import ApplyOutcome, ApplyResult, Conversation, Platform
+from .base import AdapterContract, ApplyOutcome, ApplyResult, Conversation, Platform, SelectorProbe
 
 logger = logging.getLogger("findjobs.platform.liepin")
 
@@ -106,9 +106,58 @@ async def _attr(node: Any, selector: str, attr: str) -> str:
     return ""
 
 
+async def _any_attr(node: Any, attrs: tuple[str, ...]) -> str:
+    for attr in attrs:
+        try:
+            val = await node.get_attribute(attr)
+            if val:
+                return val
+        except Exception:  # noqa: BLE001
+            pass
+    for attr in attrs:
+        try:
+            loc = node.locator(f"[{attr}]").first
+            if await loc.count():
+                val = await loc.get_attribute(attr)
+                if val:
+                    return val
+        except Exception:  # noqa: BLE001
+            pass
+    return ""
+
+
+def _contact_selector(contact_id: str) -> str:
+    safe = contact_id.replace("\\", "\\\\").replace('"', '\\"')
+    return f'[data-id="{safe}"], [data-uid="{safe}"], [data-cid="{safe}"]'
+
+
 class LiepinPlatform(Platform):
     platform = P.LIEPIN
     supports_chat = True
+
+    def contract(self) -> AdapterContract:
+        return AdapterContract(
+            platform=self.platform,
+            search=[
+                SelectorProbe(name="job_card", selectors=[SEL_JOB_CARD]),
+                SelectorProbe(name="job_name", selectors=[SEL_JOB_NAME]),
+                SelectorProbe(name="company", selectors=[SEL_COMPANY]),
+            ],
+            detail=[
+                SelectorProbe(name="description", selectors=[SEL_DETAIL_JD], required=False),
+                SelectorProbe(name="hr_name", selectors=[SEL_DETAIL_HR_NAME], required=False),
+            ],
+            apply=[
+                SelectorProbe(name="apply_button", selectors=[SEL_APPLY_BTN], required=False),
+                SelectorProbe(name="chat_button", selectors=[SEL_CHAT_BTN], required=False),
+            ],
+            chat=[
+                SelectorProbe(name="chat_input", selectors=[SEL_CHAT_INPUT]),
+                SelectorProbe(name="send", selectors=[SEL_CHAT_SEND]),
+            ],
+            login_markers=["登录", "扫码"],
+            limit_markers=["今日", "上限", "频繁"],
+        )
 
     # ----------------------------------------------------------------- auth
     async def ensure_login(self, page: Any, *, timeout: float = 180.0) -> bool:
@@ -151,9 +200,11 @@ class LiepinPlatform(Platform):
             login_link = page.locator(
                 "a:has-text('登录'), a.login, .login-btn, a:has-text('注册')"
             ).first
-            return not await login_link.count()
+            if await login_link.count():
+                return False
         except Exception:  # noqa: BLE001
-            return False
+            pass
+        return False
 
     # --------------------------------------------------------------- search
     async def search(
@@ -177,6 +228,7 @@ class LiepinPlatform(Platform):
             except Exception as exc:  # noqa: BLE001
                 logger.warning("打开搜索页失败 (curPage=%s): %s", page_no, exc)
                 break
+            await self._wait_for_cards(page)
             await human_delay(1.5, 3.0)
             await self._scroll(page)
 
@@ -349,7 +401,18 @@ class LiepinPlatform(Platform):
                 await human_delay(0.8, 1.6)
         except Exception:  # noqa: BLE001
             pass
-        return ApplyResult(outcome=ApplyOutcome.SUBMITTED, message="已投递简历")
+        if await self._already_applied(page):
+            return ApplyResult(outcome=ApplyOutcome.SUBMITTED, message="已投递简历")
+        return ApplyResult(outcome=ApplyOutcome.SKIPPED, message="未确认投递成功，需人工检查")
+
+    async def _already_applied(self, page: Any) -> bool:
+        for marker in ("已投递", "已申请", "投递成功", "申请成功", "已处理"):
+            try:
+                if await page.locator(f"text={marker}").first.count():
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
 
     async def _hit_limit(self, page: Any) -> bool:
         for marker in ("今日沟通", "今日投递", "上限", "达到上限", "次数已用完", "已达每日上限"):
@@ -381,7 +444,7 @@ class LiepinPlatform(Platform):
                 unread = bool(
                     await it.locator(".unread-count, .badge-count, .red-dot, .unread").first.count()
                 )
-                cid = await _attr(it, "[data-id], [data-uid], [data-cid]", "data-id") or f"idx-{i}"
+                cid = await _any_attr(it, ("data-id", "data-uid", "data-cid")) or f"idx-{i}"
                 convos.append(
                     Conversation(
                         platform=P.LIEPIN,
@@ -400,8 +463,16 @@ class LiepinPlatform(Platform):
         try:
             idx = convo.raw.get("index", 0)
             items = page.locator(".im-conversation-item, .chat-list li, .conversation-item")
-            if idx < await items.count():
+            clicked = False
+            if not str(convo.contact_id).startswith("idx-"):
+                stable = page.locator(_contact_selector(convo.contact_id)).first
+                if await stable.count():
+                    await stable.click()
+                    clicked = True
+            if not clicked and idx < await items.count():
                 await items.nth(idx).click()
+                clicked = True
+            if clicked:
                 await human_delay(1.0, 2.0)
             msgs: list[ChatMessage] = []
             bubbles = page.locator(".im-message-item, .message-item, .chat-content .item")
@@ -437,3 +508,9 @@ class LiepinPlatform(Platform):
         for _ in range(4):
             await page.mouse.wheel(0, int(jitter(600, 1100)))
             await asyncio.sleep(jitter(0.4, 0.9))
+
+    async def _wait_for_cards(self, page: Any) -> None:
+        try:
+            await page.locator(SEL_JOB_CARD).first.wait_for(state="attached", timeout=12000)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("等待岗位卡片超时或无结果: %s", exc)

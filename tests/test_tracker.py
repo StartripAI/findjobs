@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from findjobs.models import Application, ApplicationStatus, Job, Platform
+from findjobs.models import ActionKind, Application, ApplicationStatus, Job, Platform, ReviewStatus
 from findjobs.tracker import Tracker
 
 
@@ -68,3 +68,51 @@ def test_persistence_across_instances(tmp_path):
     t2 = Tracker(db)
     assert t2.seen("boss:a1") is True
     t2.close()
+
+
+def test_review_action_lifecycle_persists(tmp_path):
+    db = tmp_path / "db.sqlite"
+    t = Tracker(db)
+    action = t.enqueue_review_action(
+        kind=ActionKind.APPLY,
+        application_key="boss:a1",
+        payload={"job_key": "boss:a1", "greeting": "hello"},
+    )
+    assert action.status == ReviewStatus.PENDING
+    approved = t.approve_review_action(action.id)
+    assert approved.status == ReviewStatus.APPROVED
+    t.close()
+
+    t2 = Tracker(db)
+    got = t2.get_review_action(action.id)
+    assert got is not None
+    assert got.status == ReviewStatus.APPROVED
+    consumed = t2.consume_review_action(
+        kind=ActionKind.APPLY,
+        application_key="boss:a1",
+        payload_hash=got.payload_hash,
+    )
+    assert consumed is not None
+    assert consumed.status == ReviewStatus.CONSUMED
+    assert t2.consume_review_action(
+        kind=ActionKind.APPLY,
+        application_key="boss:a1",
+        payload_hash=got.payload_hash,
+    ) is None
+    t2.close()
+
+
+def test_audit_events_are_redacted(tmp_path):
+    t = Tracker(tmp_path / "db.sqlite")
+    event = t.append_audit(
+        "test",
+        application_key="boss:a1",
+        message="stored",
+        payload={"api_key": "sk-secret", "phone": "13800000000", "safe": "ok"},
+    )
+    assert event.payload["api_key"] == "[redacted-secret]"
+    assert event.payload["phone"] == "[redacted-contact]"
+    events = t.list_audit_events()
+    assert len(events) == 1
+    assert events[0].payload["safe"] == "ok"
+    t.close()
