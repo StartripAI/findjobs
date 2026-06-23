@@ -22,13 +22,27 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: uv pip install --system -e ".[dev]"
+        run: uv pip install -e ".[dev]"
 
       - name: Lint (ruff)
         run: ruff check .
 
-      - name: Type-check (mypy, non-blocking)
-        run: mypy findjobs || true
+      - name: Type-check (mypy)
+        run: mypy findjobs
 
       - name: Test (pytest)
         run: pytest -q
+
+      - name: Build package
+        run: python -m build
+
+      - name: Check package metadata
+        run: twine check dist/*
+
+      - name: Check wheel contents
+        run: check-wheel-contents dist/*.whl
+
+      - name: Wheel smoke test
+        run: |
+          uv pip install --force-reinstall --no-deps dist/*.whl
+          findjobs version

@@ -34,7 +34,7 @@ from ..browser.humanize import human_delay, human_type, jitter
 from ..models import Job, JobType
 from ..models import Platform as P
 from ..parsing import parse_salary
-from .base import ApplyOutcome, ApplyResult, Conversation, Platform
+from .base import AdapterContract, ApplyOutcome, ApplyResult, Conversation, Platform, SelectorProbe
 
 logger = logging.getLogger("findjobs.platform.lagou")
 
@@ -131,6 +131,24 @@ class LagouPlatform(Platform):
     # 拉勾以投递为主，聊天只是少数岗位的兜底，因此不声明支持自动聊天。
     supports_chat = False
 
+    def contract(self) -> AdapterContract:
+        return AdapterContract(
+            platform=self.platform,
+            search=[
+                SelectorProbe(name="job_card", selectors=[SEL_JOB_CARD]),
+                SelectorProbe(name="job_name", selectors=[SEL_JOB_NAME]),
+                SelectorProbe(name="company", selectors=[SEL_COMPANY]),
+            ],
+            detail=[SelectorProbe(name="description", selectors=[SEL_DETAIL_JD], required=False)],
+            apply=[
+                SelectorProbe(name="apply_button", selectors=[SEL_APPLY_BTN], required=False),
+                SelectorProbe(name="chat_button", selectors=[SEL_CHAT_BTN], required=False),
+                SelectorProbe(name="applied_marker", selectors=[SEL_APPLIED_MARK], required=False),
+            ],
+            login_markers=["登录", "扫码"],
+            limit_markers=["滑块", "验证", "频繁", "上限"],
+        )
+
     # ----------------------------------------------------------------- auth
     async def ensure_login(self, page: Any, *, timeout: float = 180.0) -> bool:
         await page.goto(f"{BASE}/", wait_until="domcontentloaded")
@@ -171,9 +189,11 @@ class LagouPlatform(Platform):
             login_link = page.locator(
                 "a:has-text('登录'), a:has-text('登录/注册'), [class*='login']"
             ).first
-            return not await login_link.count()
+            if await login_link.count():
+                return False
         except Exception:  # noqa: BLE001
-            return False
+            pass
+        return False
 
     # --------------------------------------------------------------- search
     async def search(
@@ -198,6 +218,7 @@ class LagouPlatform(Platform):
             except Exception as exc:  # noqa: BLE001
                 logger.warning("打开搜索页失败 (page=%s): %s", page_no, exc)
                 break
+            await self._wait_for_cards(page)
             await human_delay(1.5, 3.0)
 
             # 命中风控/滑块墙时多翻无益，直接停下来交给人工。
@@ -361,8 +382,7 @@ class LagouPlatform(Platform):
 
             if await page.locator(SEL_APPLIED_MARK).first.count():
                 return ApplyResult(outcome=ApplyOutcome.SUBMITTED, message="已投递简历")
-            # 即便没看到「已投递」标记，确认框走完也按已提交处理，避免误判失败。
-            return ApplyResult(outcome=ApplyOutcome.SUBMITTED, message="已提交投递")
+            return ApplyResult(outcome=ApplyOutcome.SKIPPED, message="未确认投递成功，需人工检查")
         except Exception as exc:  # noqa: BLE001
             logger.warning("投递失败 (%s): %s", job.short(), exc)
             return ApplyResult(outcome=ApplyOutcome.FAILED, message=str(exc))
@@ -444,3 +464,9 @@ class LagouPlatform(Platform):
         for _ in range(4):
             await page.mouse.wheel(0, int(jitter(600, 1100)))
             await asyncio.sleep(jitter(0.4, 0.9))
+
+    async def _wait_for_cards(self, page: Any) -> None:
+        try:
+            await page.locator(SEL_JOB_CARD).first.wait_for(state="attached", timeout=12000)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("等待岗位卡片超时或无结果: %s", exc)

@@ -25,7 +25,7 @@ from urllib.parse import urlparse
 from ..browser.humanize import human_delay, human_type
 from ..models import Job, JobType
 from ..models import Platform as P
-from .base import ApplyOutcome, ApplyResult, Platform
+from .base import AdapterContract, ApplyOutcome, ApplyResult, Platform, SelectorProbe
 
 logger = logging.getLogger("findjobs.platform.generic")
 
@@ -41,6 +41,14 @@ def _detect_ats(url: str) -> str:
     if "myworkdayjobs" in host or "workday" in host:
         return "workday"
     return "generic"
+
+
+def _safe_application_url(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "https" and host:
+        return True
+    return parsed.scheme == "http" and host in {"localhost", "127.0.0.1", "::1"}
 
 
 # Identity-field selector candidates, ordered most- to least-specific.
@@ -74,6 +82,23 @@ class GenericWebPlatform(Platform):
     platform = P.GENERIC
     supports_chat = False
 
+    def contract(self) -> AdapterContract:
+        return AdapterContract(
+            platform=self.platform,
+            search=[
+                SelectorProbe(name="title", selectors=["h1", ".app-title", "[data-qa='posting-name']"]),
+                SelectorProbe(name="body", selectors=["#content", ".posting", "main", "article", "body"]),
+            ],
+            detail=[SelectorProbe(name="body", selectors=["#content", ".posting", "main", "article", "body"])],
+            apply=[
+                SelectorProbe(name="identity", selectors=[SEL_FULL_NAME, SEL_EMAIL], required=False),
+                SelectorProbe(name="file", selectors=[SEL_FILE], required=False),
+                SelectorProbe(name="submit", selectors=[SEL_SUBMIT]),
+            ],
+            login_markers=["Sign in", "Login", "登录"],
+            limit_markers=["captcha", "verification", "too many"],
+        )
+
     # --------------------------------------------------------------- auth
     async def ensure_login(self, page: Any, *, timeout: float = 180.0) -> bool:
         # Company career sites generally let you apply without an account; if a
@@ -92,8 +117,11 @@ class GenericWebPlatform(Platform):
     ) -> AsyncIterator[Job]:
         """Treat ``keyword`` as a job-posting URL and yield a single Job for it."""
         url = keyword.strip()
-        if not url.lower().startswith("http"):
+        if not url.lower().startswith(("http://", "https://")):
             logger.warning("generic 平台的 keyword 必须是职位 URL，已跳过: %s", url)
+            return
+        if not _safe_application_url(url):
+            logger.warning("generic 平台只接受 HTTPS 职位 URL（本机调试除外），已跳过: %s", url)
             return
         try:
             await page.goto(url, wait_until="domcontentloaded")
@@ -150,9 +178,31 @@ class GenericWebPlatform(Platform):
     # -------------------------------------------------------------- apply
     async def apply(self, page: Any, job: Job, greeting: str) -> ApplyResult:
         try:
+            if not job.url or not _safe_application_url(job.url):
+                return ApplyResult(
+                    outcome=ApplyOutcome.SKIPPED,
+                    message="官网投递 URL 必须是 HTTPS（本机调试除外）",
+                )
             if page.url.split("?")[0] != (job.url or "").split("?")[0]:
                 await page.goto(job.url, wait_until="domcontentloaded")
                 await human_delay(1.0, 2.0)
+
+            if self.dry_run:
+                planned = []
+                if self.resume.name:
+                    planned.append("name")
+                if self.resume.email:
+                    planned.append("email")
+                if self.resume.phone:
+                    planned.append("phone")
+                if self.resume.resume_file:
+                    planned.append("resume")
+                if self.llm is not None:
+                    planned.append("free_text")
+                return ApplyResult(
+                    outcome=ApplyOutcome.SUBMITTED,
+                    message=f"(dry-run) 将填写: {', '.join(planned) or '无可填字段'}（未提交）",
+                )
 
             # Some ATS show an "Apply for this job" button before the form.
             await self._open_form(page)
@@ -183,12 +233,6 @@ class GenericWebPlatform(Platform):
             # Free-text questions (cover letter / "why us") via the LLM.
             answered = await self._answer_free_text(page, job)
             filled.extend(answered)
-
-            if self.dry_run:
-                return ApplyResult(
-                    outcome=ApplyOutcome.SUBMITTED,
-                    message=f"(dry-run) 已填写: {', '.join(filled) or '无可填字段'}（未提交）",
-                )
 
             submit = page.locator(SEL_SUBMIT).first
             if not await submit.count():
@@ -226,6 +270,9 @@ class GenericWebPlatform(Platform):
     async def _upload_resume(self, page: Any) -> bool:
         path = self.resume.resume_file
         if not path:
+            return False
+        if not self.allow_resume_upload:
+            logger.warning("未开启 consent.resume_upload，跳过上传简历文件")
             return False
         p = Path(path).expanduser()
         if not p.exists():

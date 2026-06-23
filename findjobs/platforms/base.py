@@ -37,10 +37,45 @@ class ApplyOutcome(str, enum.Enum):
 class ApplyResult(BaseModel):
     outcome: ApplyOutcome
     message: str = ""
+    diagnostics: list[str] = Field(default_factory=list)
+    artifact_paths: list[str] = Field(default_factory=list)
+    confirmed: bool = False
+    retry: str | None = None
 
     @property
     def ok(self) -> bool:
         return self.outcome in (ApplyOutcome.SUBMITTED, ApplyOutcome.ALREADY_APPLIED)
+
+
+class SelectorProbe(BaseModel):
+    name: str
+    selectors: list[str] = Field(default_factory=list)
+    required: bool = True
+
+
+class AdapterContract(BaseModel):
+    platform: PlatformEnum
+    search: list[SelectorProbe] = Field(default_factory=list)
+    detail: list[SelectorProbe] = Field(default_factory=list)
+    apply: list[SelectorProbe] = Field(default_factory=list)
+    chat: list[SelectorProbe] = Field(default_factory=list)
+    login_markers: list[str] = Field(default_factory=list)
+    limit_markers: list[str] = Field(default_factory=list)
+
+
+class PlatformHealth(BaseModel):
+    platform: PlatformEnum
+    ok: bool
+    selector_hits: dict[str, int] = Field(default_factory=dict)
+    markers: list[str] = Field(default_factory=list)
+    issues: list[str] = Field(default_factory=list)
+
+
+class AutomationDiagnostic(BaseModel):
+    platform: PlatformEnum
+    action: str
+    message: str = ""
+    artifact_paths: list[str] = Field(default_factory=list)
 
 
 class Conversation(BaseModel):
@@ -69,13 +104,24 @@ class Platform(abc.ABC):
     #: Whether this adapter supports the recruiter-chat / auto-reply flow.
     supports_chat: bool = False
 
-    def __init__(self, resume: Resume, *, dry_run: bool = True, llm: Any = None):
+    def __init__(
+        self,
+        resume: Resume,
+        *,
+        dry_run: bool = True,
+        llm: Any = None,
+        allow_resume_upload: bool = False,
+    ):
         self.resume = resume
         self.dry_run = dry_run
+        self.allow_resume_upload = allow_resume_upload
         #: Optional :class:`~findjobs.llm.client.LLMClient`. Most adapters ignore
         #: it; the generic overseas applier uses it to answer free-text form
         #: questions. Wired up by the pipeline after construction.
         self.llm = llm
+
+    def contract(self) -> AdapterContract:
+        return AdapterContract(platform=self.platform)
 
     # ----------------------------------------------------------------- auth
     @abc.abstractmethod

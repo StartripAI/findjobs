@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, TypeVar
+from urllib.parse import urlparse
 
 from tenacity import (
     retry,
@@ -29,6 +30,7 @@ from tenacity import (
 from ..config import LLMConfig
 
 logger = logging.getLogger("findjobs.llm")
+T = TypeVar("T")
 
 
 class LLMError(RuntimeError):
@@ -110,6 +112,8 @@ class LLMClient:
                     "未配置 LLM API key。请设置 config.yaml 的 llm.api_key，"
                     "或导出环境变量（如 OPENAI_API_KEY / DASHSCOPE_API_KEY / DEEPSEEK_API_KEY）。"
                 )
+            if self.cfg.base_url and not _safe_llm_base_url(self.cfg.base_url):
+                raise LLMError("LLM base_url 必须使用 HTTPS（本机 localhost/127.0.0.1 除外）")
             self._client = OpenAI(
                 api_key=key,
                 base_url=self.cfg.base_url or None,
@@ -222,4 +226,34 @@ class LLMClient:
             try:
                 return _extract_json(repair)
             except json.JSONDecodeError as exc:
-                raise LLMError(f"模型未返回合法 JSON: {text[:200]}") from exc
+                raise LLMError("模型未返回合法 JSON") from exc
+
+    def complete_model(
+        self,
+        schema: type[T],
+        system: str,
+        user: str,
+        *,
+        model: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> T:
+        data = self.complete_json(
+            system,
+            user,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        try:
+            return schema.model_validate(data)  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001
+            raise LLMError(f"模型返回 JSON 不符合结构: {exc}") from exc
+
+
+def _safe_llm_base_url(base_url: str) -> bool:
+    parsed = urlparse(base_url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "https":
+        return True
+    return parsed.scheme == "http" and host in {"localhost", "127.0.0.1", "::1"}

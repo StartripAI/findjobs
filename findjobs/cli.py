@@ -28,7 +28,7 @@ from rich.table import Table
 
 from . import __version__
 from .config import Config, ConfigError, load_config, load_resume
-from .models import ApplicationStatus, Platform
+from .models import ActionKind, ApplicationStatus, Platform, ReviewStatus, RunMode
 from .templates import CONFIG_TEMPLATE, RESUME_TEMPLATE
 
 app = typer.Typer(
@@ -38,6 +38,12 @@ app = typer.Typer(
     add_completion=False,
 )
 console = Console()
+review_app = typer.Typer(help="本地审批队列：查看、批准、拒绝待执行动作。")
+audit_app = typer.Typer(help="本地审计日志：查看脱敏后的动作记录。")
+backup_app = typer.Typer(help="本地数据库备份与恢复。")
+app.add_typer(review_app, name="review")
+app.add_typer(audit_app, name="audit")
+app.add_typer(backup_app, name="backup")
 
 
 def _setup_logging(verbose: bool) -> None:
@@ -100,6 +106,25 @@ def _parse_platforms(values: list[str] | None) -> list[Platform] | None:
     return out
 
 
+def _apply_mode_override(config: Config, mode: str | None, dry_run: bool | None) -> None:
+    if mode is not None:
+        try:
+            config.run.mode = RunMode(mode)
+        except ValueError as exc:
+            valid = ", ".join(m.value for m in RunMode)
+            console.print(f"[red]未知模式 '{mode}'。可选: {valid}[/red]")
+            raise typer.Exit(code=1) from exc
+        config.run.dry_run = config.run.mode in {RunMode.PREVIEW, RunMode.ASSIST}
+        return
+    if dry_run is not None:
+        config.run.dry_run = dry_run
+        config.run.mode = RunMode.PREVIEW if dry_run else RunMode.SUPERVISED_LIVE
+
+
+def _mode_label(config: Config) -> str:
+    return (config.run.mode or (RunMode.PREVIEW if config.run.dry_run else RunMode.SUPERVISED_LIVE)).value
+
+
 async def _with_session(config: Config, headless: bool, coro_factory):
     from .browser.session import BrowserSession
 
@@ -107,6 +132,7 @@ async def _with_session(config: Config, headless: bool, coro_factory):
         config.resolved_data_dir,
         headless=headless,
         locale=config.run.locale,
+        stealth=config.run.stealth,
     ) as session:
         return await coro_factory(session)
 
@@ -148,9 +174,12 @@ def init(
 def doctor(
     config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c"),
     resume_path: Path = typer.Option(Path("resume.yaml"), "--resume", "-r"),
+    privacy: bool = typer.Option(False, "--privacy", help="运行本地隐私检查"),
+    platform: str | None = typer.Option(None, "--platform", help="检查指定平台 adapter contract"),
 ) -> None:
     """环境自检：依赖、浏览器、配置、LLM key。"""
     ok = True
+    config = None
 
     # playwright + browser
     try:
@@ -197,6 +226,38 @@ def doctor(
         ok = False
         console.print(f"[red]✗[/red] 简历不存在: {resume_path}（运行 findjobs init）")
 
+    if privacy and config is not None:
+        from .doctor import privacy_checks
+
+        console.print("\n[bold]Privacy checks[/bold]")
+        for check in privacy_checks(config, config_path=config_path, resume_path=resume_path):
+            color = "green" if check.ok else ("yellow" if check.severity == "warning" else "red")
+            mark = "✓" if check.ok else "!"
+            console.print(f"[{color}]{mark}[/{color}] {check.name}: {check.message}")
+            if not check.ok and check.severity == "error":
+                ok = False
+
+    if platform:
+        try:
+            selected = Platform(platform)
+            from .platforms import get_platform
+
+            adapter = get_platform(selected)(load_resume(resume_path), dry_run=True)
+            contract = adapter.contract()
+            required = sum(
+                1
+                for group in (contract.search, contract.detail, contract.apply, contract.chat)
+                for probe in group
+                if probe.required
+            )
+            console.print(
+                f"[green]✓[/green] {selected.display_name} adapter contract: "
+                f"{required} required selector probes"
+            )
+        except (ConfigError, ValueError, KeyError) as exc:
+            ok = False
+            console.print(f"[red]✗[/red] 平台检查失败: {exc}")
+
     console.print("\n[bold green]自检通过，可以开始。[/bold green]" if ok else "\n[bold red]请先修复以上问题。[/bold red]")
     raise typer.Exit(code=0 if ok else 1)
 
@@ -230,6 +291,7 @@ def apply(
     config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c"),
     resume_path: Path = typer.Option(Path("resume.yaml"), "--resume", "-r"),
     platforms: list[str] | None = typer.Option(None, "--platform", "-p"),
+    mode: str | None = typer.Option(None, "--mode", help="preview|assist|supervised-live|live"),
     dry_run: bool | None = typer.Option(None, "--dry-run/--no-dry-run", help="覆盖配置中的 dry_run"),
     limit: int | None = typer.Option(None, "--limit", "-l", help="本次最大投递数"),
     headless: bool | None = typer.Option(None, "--headless/--no-headless"),
@@ -238,12 +300,13 @@ def apply(
     """搜索 → 匹配 → 生成打招呼 → 投递。"""
     _setup_logging(verbose)
     config, resume = _load(config_path, resume_path)
-    if dry_run is not None:
-        config.run.dry_run = dry_run
+    _apply_mode_override(config, mode, dry_run)
     if headless is not None:
         config.run.headless = headless
-    if config.run.dry_run:
-        console.print("[bold yellow]DRY-RUN 模式：只预览不实际投递。加 --no-dry-run 才会真正投递。[/bold yellow]")
+    if _mode_label(config) in {"preview", "assist"}:
+        console.print("[bold yellow]安全预览模式：只生成本地审批项，不实际投递。[/bold yellow]")
+    elif _mode_label(config) == "supervised-live":
+        console.print("[bold yellow]监督 live 模式：只投递已批准且内容未变的审批项。[/bold yellow]")
 
     pipeline, tracker = _build_pipeline(config, resume)
     targets = _parse_platforms(platforms)
@@ -262,6 +325,7 @@ def chat(
     config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c"),
     resume_path: Path = typer.Option(Path("resume.yaml"), "--resume", "-r"),
     platforms: list[str] | None = typer.Option(None, "--platform", "-p"),
+    mode: str | None = typer.Option(None, "--mode", help="preview|assist|supervised-live|live"),
     dry_run: bool | None = typer.Option(None, "--dry-run/--no-dry-run"),
     headless: bool | None = typer.Option(None, "--headless/--no-headless"),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
@@ -269,8 +333,7 @@ def chat(
     """自动回复招聘方消息（支持的平台：Boss直聘、猎聘）。"""
     _setup_logging(verbose)
     config, resume = _load(config_path, resume_path)
-    if dry_run is not None:
-        config.run.dry_run = dry_run
+    _apply_mode_override(config, mode, dry_run)
     if headless is not None:
         config.run.headless = headless
 
@@ -290,14 +353,14 @@ def chat(
 def run(
     config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c"),
     resume_path: Path = typer.Option(Path("resume.yaml"), "--resume", "-r"),
+    mode: str | None = typer.Option(None, "--mode", help="preview|assist|supervised-live|live"),
     dry_run: bool | None = typer.Option(None, "--dry-run/--no-dry-run"),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """完整流程：先投递，再自动回复。"""
     _setup_logging(verbose)
     config, resume = _load(config_path, resume_path)
-    if dry_run is not None:
-        config.run.dry_run = dry_run
+    _apply_mode_override(config, mode, dry_run)
 
     pipeline, tracker = _build_pipeline(config, resume)
 
@@ -309,6 +372,168 @@ def run(
         asyncio.run(_with_session(config, config.run.headless, _run))
     finally:
         tracker.close()
+
+
+@review_app.command(name="list")
+def review_list(
+    config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c"),
+    status_filter: str = typer.Option(ReviewStatus.PENDING.value, "--status", "-s"),
+    kind_filter: str | None = typer.Option(None, "--kind", "-k"),
+    limit: int = typer.Option(50, "--limit", "-l"),
+) -> None:
+    """列出本地待审批动作。"""
+    try:
+        config = load_config(config_path)
+        status = ReviewStatus(status_filter) if status_filter else None
+        kind = ActionKind(kind_filter) if kind_filter else None
+    except (ConfigError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    from .tracker import Tracker
+
+    tracker = Tracker(config.resolved_data_dir / "findjobs.db")
+    actions = tracker.list_review_actions(status=status, kind=kind, limit=limit)
+    tracker.close()
+    if not actions:
+        console.print("没有匹配的审批项。")
+        return
+    table = Table(show_header=True, header_style="bold cyan")
+    table.add_column("ID")
+    table.add_column("类型")
+    table.add_column("状态")
+    table.add_column("岗位")
+    table.add_column("摘要")
+    for action in actions:
+        payload = action.payload
+        title = str(payload.get("title") or payload.get("job_title") or "")[:24]
+        company = str(payload.get("company") or payload.get("contact_name") or "")[:18]
+        summary = str(payload.get("greeting") or payload.get("reply") or "")[:40]
+        table.add_row(action.id, action.kind.value, action.status.value, f"{title} @ {company}", summary)
+    console.print(table)
+
+
+@review_app.command(name="approve")
+def review_approve(
+    action_id: str,
+    config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c"),
+) -> None:
+    """批准一个本地审批项。"""
+    try:
+        config = load_config(config_path)
+        from .tracker import Tracker
+
+        tracker = Tracker(config.resolved_data_dir / "findjobs.db")
+        action = tracker.approve_review_action(action_id)
+        tracker.close()
+    except (ConfigError, KeyError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(f"[green]已批准:[/green] {action.id}")
+
+
+@review_app.command(name="reject")
+def review_reject(
+    action_id: str,
+    reason: str | None = typer.Option(None, "--reason", "-r"),
+    config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c"),
+) -> None:
+    """拒绝一个本地审批项。"""
+    try:
+        config = load_config(config_path)
+        from .tracker import Tracker
+
+        tracker = Tracker(config.resolved_data_dir / "findjobs.db")
+        action = tracker.reject_review_action(action_id, reason=reason)
+        tracker.close()
+    except (ConfigError, KeyError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(f"[yellow]已拒绝:[/yellow] {action.id}")
+
+
+@audit_app.command(name="list")
+def audit_list(
+    config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c"),
+    limit: int = typer.Option(50, "--limit", "-l"),
+) -> None:
+    """列出本地脱敏审计日志。"""
+    try:
+        config = load_config(config_path)
+    except ConfigError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    from .tracker import Tracker
+
+    tracker = Tracker(config.resolved_data_dir / "findjobs.db")
+    events = tracker.list_audit_events(limit=limit)
+    tracker.close()
+    if not events:
+        console.print("还没有审计记录。")
+        return
+    table = Table(show_header=True, header_style="bold cyan")
+    table.add_column("时间")
+    table.add_column("类型")
+    table.add_column("对象")
+    table.add_column("消息")
+    for event in events:
+        table.add_row(
+            event.created_at.isoformat(timespec="seconds"),
+            event.kind,
+            event.application_key or "-",
+            event.message[:60],
+        )
+    console.print(table)
+
+
+@backup_app.command(name="export")
+def backup_export(
+    output: Path = typer.Option(..., "--output", "-o", help="输出 JSON 备份路径"),
+    config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c"),
+) -> None:
+    """导出本地 tracker 数据库快照。"""
+    try:
+        config = load_config(config_path)
+    except ConfigError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    from .backup import export_backup
+    from .tracker import Tracker
+
+    tracker = Tracker(config.resolved_data_dir / "findjobs.db")
+    path = export_backup(tracker, output)
+    tracker.close()
+    console.print(f"[green]已导出:[/green] {path}")
+
+
+@backup_app.command(name="import")
+def backup_import(
+    input_path: Path = typer.Option(..., "--input", "-i", help="输入 JSON 备份路径"),
+    mode: str = typer.Option("merge", "--mode", help="merge|replace"),
+    config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c"),
+) -> None:
+    """导入本地 tracker 数据库快照。"""
+    try:
+        config = load_config(config_path)
+    except ConfigError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    from .backup import import_backup
+    from .tracker import Tracker
+
+    tracker = Tracker(config.resolved_data_dir / "findjobs.db")
+    try:
+        counts = import_backup(tracker, input_path, mode=mode)  # type: ignore[arg-type]
+    except (OSError, ValueError) as exc:
+        tracker.close()
+        console.print(f"[red]导入失败:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+    tracker.close()
+    console.print(
+        "[green]已导入:[/green] "
+        f"{counts['applications']} applications, "
+        f"{counts['review_actions']} review actions, "
+        f"{counts['audit_events']} audit events"
+    )
 
 
 @app.command()
@@ -340,6 +565,25 @@ def status(
     console.print(f"今日已投递: [bold green]{applied_today}[/bold green]")
 
 
+@app.command()
+def dashboard(
+    config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c"),
+    host: str = typer.Option("127.0.0.1", "--host"),
+    port: int = typer.Option(8765, "--port", min=1, max=65535),
+) -> None:
+    """启动本地 Dashboard（只读/编辑本地 tracker，不触发浏览器自动化）。"""
+    try:
+        import uvicorn
+
+        from .dashboard.app import create_app
+    except ImportError as exc:
+        console.print("[red]缺少 dashboard 依赖，请安装: pip install 'findjobs[dashboard]'[/red]")
+        raise typer.Exit(code=1) from exc
+    api = create_app(config_path)
+    console.print(f"[green]Dashboard:[/green] http://{host}:{port}")
+    uvicorn.run(api, host=host, port=port, log_level="info")
+
+
 @app.command(name="list")
 def list_apps(
     config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c"),
@@ -354,8 +598,18 @@ def list_apps(
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from exc
 
-    st = ApplicationStatus(status_filter) if status_filter else None
-    pf = Platform(platform_filter) if platform_filter else None
+    try:
+        st = ApplicationStatus(status_filter) if status_filter else None
+    except ValueError as exc:
+        valid = ", ".join(s.value for s in ApplicationStatus)
+        console.print(f"[red]未知状态 '{status_filter}'。可选: {valid}[/red]")
+        raise typer.Exit(code=1) from exc
+    try:
+        pf = Platform(platform_filter) if platform_filter else None
+    except ValueError as exc:
+        valid = ", ".join(p.value for p in Platform)
+        console.print(f"[red]未知平台 '{platform_filter}'。可选: {valid}[/red]")
+        raise typer.Exit(code=1) from exc
     from .tracker import Tracker
 
     tracker = Tracker(config.resolved_data_dir / "findjobs.db")

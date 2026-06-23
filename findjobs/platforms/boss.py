@@ -26,7 +26,7 @@ from ..browser.humanize import human_delay, human_type, jitter
 from ..models import ChatMessage, Job, JobType
 from ..models import Platform as P
 from ..parsing import parse_salary
-from .base import ApplyOutcome, ApplyResult, Conversation, Platform
+from .base import AdapterContract, ApplyOutcome, ApplyResult, Conversation, Platform, SelectorProbe
 
 logger = logging.getLogger("findjobs.platform.boss")
 
@@ -94,9 +94,59 @@ async def _attr(node: Any, selector: str, attr: str) -> str:
     return ""
 
 
+async def _any_attr(node: Any, attrs: tuple[str, ...]) -> str:
+    for attr in attrs:
+        try:
+            val = await node.get_attribute(attr)
+            if val:
+                return val
+        except Exception:  # noqa: BLE001
+            pass
+    for attr in attrs:
+        try:
+            loc = node.locator(f"[{attr}]").first
+            if await loc.count():
+                val = await loc.get_attribute(attr)
+                if val:
+                    return val
+        except Exception:  # noqa: BLE001
+            pass
+    return ""
+
+
+def _contact_selector(contact_id: str) -> str:
+    safe = contact_id.replace("\\", "\\\\").replace('"', '\\"')
+    return f'[data-id="{safe}"], [data-uid="{safe}"], [data-cid="{safe}"]'
+
+
 class BossPlatform(Platform):
     platform = P.BOSS
     supports_chat = True
+
+    def contract(self) -> AdapterContract:
+        return AdapterContract(
+            platform=self.platform,
+            search=[
+                SelectorProbe(name="job_card", selectors=[SEL_JOB_CARD]),
+                SelectorProbe(name="job_name", selectors=[SEL_JOB_NAME]),
+                SelectorProbe(name="company", selectors=[SEL_COMPANY]),
+            ],
+            detail=[
+                SelectorProbe(name="description", selectors=[SEL_DETAIL_JD], required=False),
+                SelectorProbe(name="hr_name", selectors=[SEL_DETAIL_HR_NAME], required=False),
+            ],
+            apply=[
+                SelectorProbe(name="chat_button", selectors=[SEL_CHAT_BTN]),
+                SelectorProbe(name="chat_input", selectors=[SEL_CHAT_INPUT]),
+                SelectorProbe(name="send", selectors=[SEL_CHAT_SEND]),
+            ],
+            chat=[
+                SelectorProbe(name="chat_input", selectors=[SEL_CHAT_INPUT]),
+                SelectorProbe(name="send", selectors=[SEL_CHAT_SEND]),
+            ],
+            login_markers=["登录", "扫码"],
+            limit_markers=["今日沟通人数已达上限", "操作过于频繁"],
+        )
 
     # ----------------------------------------------------------------- auth
     async def ensure_login(self, page: Any, *, timeout: float = 180.0) -> bool:
@@ -128,9 +178,11 @@ class BossPlatform(Platform):
         # Fallback: presence of a visible "登录/注册" entry means logged out.
         try:
             login_link = page.locator("a:has-text('登录'), a.btn-login").first
-            return not await login_link.count()
+            if await login_link.count():
+                return False
         except Exception:  # noqa: BLE001
-            return False
+            pass
+        return False
 
     # --------------------------------------------------------------- search
     async def search(
@@ -153,6 +205,7 @@ class BossPlatform(Platform):
             except Exception as exc:  # noqa: BLE001
                 logger.warning("打开搜索页失败 (page=%s): %s", page_no, exc)
                 break
+            await self._wait_for_cards(page)
             await human_delay(1.5, 3.0)
             await self._scroll(page)
 
@@ -309,7 +362,7 @@ class BossPlatform(Platform):
                 name = await _text(it, ".name-box .name, .name, .geek-name")
                 last = await _text(it, ".push-text, .last-msg-text, .gray")
                 unread = bool(await it.locator(".badge-count, .red-dot, .unread").first.count())
-                cid = await _attr(it, "[data-id], [data-uid]", "data-id") or f"idx-{i}"
+                cid = await _any_attr(it, ("data-id", "data-uid", "data-cid")) or f"idx-{i}"
                 convos.append(
                     Conversation(
                         platform=P.BOSS,
@@ -328,8 +381,16 @@ class BossPlatform(Platform):
         try:
             idx = convo.raw.get("index", 0)
             items = page.locator(".user-list li, .chat-list li, .geek-item-wrap")
-            if idx < await items.count():
+            clicked = False
+            if not str(convo.contact_id).startswith("idx-"):
+                stable = page.locator(_contact_selector(convo.contact_id)).first
+                if await stable.count():
+                    await stable.click()
+                    clicked = True
+            if not clicked and idx < await items.count():
                 await items.nth(idx).click()
+                clicked = True
+            if clicked:
                 await human_delay(1.0, 2.0)
             msgs: list[ChatMessage] = []
             bubbles = page.locator(".chat-message-list .message-item, .chat-content .item")
@@ -365,3 +426,9 @@ class BossPlatform(Platform):
         for _ in range(4):
             await page.mouse.wheel(0, int(jitter(600, 1100)))
             await asyncio.sleep(jitter(0.4, 0.9))
+
+    async def _wait_for_cards(self, page: Any) -> None:
+        try:
+            await page.locator(SEL_JOB_CARD).first.wait_for(state="attached", timeout=12000)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("等待岗位卡片超时或无结果: %s", exc)

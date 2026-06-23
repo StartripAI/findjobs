@@ -154,6 +154,16 @@ findjobs status             # 查看投递统计
 6. **自动对话**：读取 HR 回复，LLM 生成回复（只依据简历事实），约面试/谈 offer 等自动转人工并推送通知。
 7. **本地追踪**：所有动作写入本地 SQLite，去重、每日配额、完整历史。
 
+## 视觉说明
+
+![findjobs 是什么工具](docs/assets/findjobs-tool-overview.png)
+
+![用户从 0 到日常使用流程](docs/assets/findjobs-user-workflow.png)
+
+![投递流水线](docs/assets/findjobs-apply-pipeline.png)
+
+![自动聊天与转人工](docs/assets/findjobs-auto-chat-escalation.png)
+
 ---
 
 ## 安全、合规与风险须知（请务必阅读）

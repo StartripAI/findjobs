@@ -29,7 +29,7 @@ from ..browser.humanize import human_delay, jitter
 from ..models import Job, JobType
 from ..models import Platform as P
 from ..parsing import parse_salary
-from .base import ApplyOutcome, ApplyResult, Platform
+from .base import AdapterContract, ApplyOutcome, ApplyResult, Platform, SelectorProbe
 
 logger = logging.getLogger("findjobs.platform.zhilian")
 
@@ -113,6 +113,20 @@ class ZhilianPlatform(Platform):
     platform = P.ZHILIAN
     supports_chat = False  # 智联 靠「申请职位」投递，没有招呼/聊天流程
 
+    def contract(self) -> AdapterContract:
+        return AdapterContract(
+            platform=self.platform,
+            search=[
+                SelectorProbe(name="job_card", selectors=[SEL_JOB_CARD]),
+                SelectorProbe(name="job_name", selectors=[SEL_JOB_NAME]),
+                SelectorProbe(name="company", selectors=[SEL_COMPANY]),
+            ],
+            detail=[SelectorProbe(name="description", selectors=[SEL_DETAIL_JD], required=False)],
+            apply=[SelectorProbe(name="apply_button", selectors=[SEL_APPLY_BTN])],
+            login_markers=["登录", "扫码"],
+            limit_markers=["上限", "频繁", "验证码"],
+        )
+
     # ----------------------------------------------------------------- auth
     async def ensure_login(self, page: Any, *, timeout: float = 180.0) -> bool:
         await page.goto(f"{BASE}/", wait_until="domcontentloaded")
@@ -149,9 +163,11 @@ class ZhilianPlatform(Platform):
         # 兜底：仍能看到「登录」入口即视为未登录。
         try:
             login_link = page.locator("a:has-text('登录'), .login-btn, a[class*='login']").first
-            return not await login_link.count()
+            if await login_link.count():
+                return False
         except Exception:  # noqa: BLE001
-            return False
+            pass
+        return False
 
     # --------------------------------------------------------------- search
     async def search(
@@ -175,6 +191,7 @@ class ZhilianPlatform(Platform):
             except Exception as exc:  # noqa: BLE001
                 logger.warning("打开搜索页失败 (page=%s): %s", page_no, exc)
                 break
+            await self._wait_for_cards(page)
             await human_delay(1.5, 3.0)
             await self._scroll(page)
 
@@ -296,7 +313,7 @@ class ZhilianPlatform(Platform):
                 return ApplyResult(outcome=ApplyOutcome.LIMIT_REACHED, message="今日申请次数已达上限（约 100 次/天）")
             if await self._already_applied(page):
                 return ApplyResult(outcome=ApplyOutcome.SUBMITTED, message="已提交申请")
-            return ApplyResult(outcome=ApplyOutcome.SUBMITTED, message="已提交申请")
+            return ApplyResult(outcome=ApplyOutcome.SKIPPED, message="未确认申请成功，需人工检查")
         except Exception as exc:  # noqa: BLE001
             logger.warning("投递失败 (%s): %s", job.short(), exc)
             return ApplyResult(outcome=ApplyOutcome.FAILED, message=str(exc))
@@ -337,3 +354,9 @@ class ZhilianPlatform(Platform):
         for _ in range(4):
             await page.mouse.wheel(0, int(jitter(600, 1100)))
             await asyncio.sleep(jitter(0.4, 0.9))
+
+    async def _wait_for_cards(self, page: Any) -> None:
+        try:
+            await page.locator(SEL_JOB_CARD).first.wait_for(state="attached", timeout=12000)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("等待岗位卡片超时或无结果: %s", exc)
